@@ -16,6 +16,7 @@ The project is implemented as a Rust 2024 binary crate. It currently includes:
 - king-safety filtering;
 - check and checkmate detection;
 - pawn promotion;
+- castling and en passant;
 - interactive UCI-style square moves (`e2e4`, `e7e8q`);
 - perft counting for move-search validation.
 - alpha-beta search with material evaluation;

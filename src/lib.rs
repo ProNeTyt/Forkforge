@@ -76,6 +76,10 @@ pub struct Move {
     pub to: usize,
     /// Promotion piece for pawn moves reaching the last rank.
     pub promotion: Option<PieceKind>,
+    /// Whether this move captures a pawn en passant.
+    pub en_passant: bool,
+    /// Whether this move performs castling.
+    pub castle: bool,
 }
 
 impl Move {
@@ -84,6 +88,8 @@ impl Move {
             from,
             to,
             promotion: None,
+            en_passant: false,
+            castle: false,
         }
     }
 
@@ -92,6 +98,8 @@ impl Move {
             from,
             to,
             promotion: Some(promotion),
+            en_passant: false,
+            castle: false,
         }
     }
 }
@@ -126,21 +134,26 @@ impl std::fmt::Display for Move {
 pub struct Position {
     squares: [Option<Piece>; 64],
     pub side_to_move: Color,
+    castling: [bool; 4],
+    en_passant: Option<usize>,
 }
 
 impl Position {
     /// Creates the standard chess starting position.
     pub fn starting() -> Self {
-        Self::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w").unwrap()
+        Self::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -").unwrap()
     }
 
     /// Parses a simplified FEN containing piece placement and active color.
     ///
-    /// Castling, en passant, and move clocks are not currently stored.
+    /// Halfmove and fullmove counters are not stored; castling and en passant
+    /// are preserved from the FEN fields.
     pub fn from_fen(fen: &str) -> Option<Self> {
         let mut parts = fen.split_whitespace();
         let placement = parts.next()?;
         let active = parts.next().unwrap_or("w");
+        let castling = parts.next().unwrap_or("-");
+        let en_passant = parts.next().unwrap_or("-");
 
         let mut squares = [None; 64];
         for (row, rank) in placement.split('/').enumerate() {
@@ -187,6 +200,38 @@ impl Position {
             return None;
         }
 
+        let mut rights = [false; 4];
+        if castling != "-" {
+            for symbol in castling.chars() {
+                match symbol {
+                    'K' => rights[0] = true,
+                    'Q' => rights[1] = true,
+                    'k' => rights[2] = true,
+                    'q' => rights[3] = true,
+                    _ => return None,
+                }
+            }
+        }
+
+        let en_passant_square = if en_passant == "-" {
+            None
+        } else {
+            let square = square_name_to_index(en_passant)?;
+            let active_color = match active {
+                "w" => Color::White,
+                "b" => Color::Black,
+                _ => return None,
+            };
+            let required_rank = match active_color {
+                Color::White => 5,
+                Color::Black => 2,
+            };
+            if square / 8 != required_rank {
+                return None;
+            }
+            Some(square)
+        };
+
         Some(Self {
             squares,
             side_to_move: match active {
@@ -194,6 +239,8 @@ impl Position {
                 "b" => Color::Black,
                 _ => return None,
             },
+            castling: rights,
+            en_passant: en_passant_square,
         })
     }
 
@@ -221,11 +268,59 @@ impl Position {
             return false;
         }
 
+        if chess_move.en_passant {
+            let capture = chess_move.to as isize - piece.color.pawn_direction() * 8;
+            if let Ok(capture) = usize::try_from(capture) {
+                self.squares[capture] = None;
+            }
+        }
+
         self.squares[chess_move.to] = Some(Piece {
             kind: chess_move.promotion.unwrap_or(piece.kind),
             ..piece
         });
         self.squares[chess_move.from] = None;
+
+        match chess_move.to {
+            0 => self.castling[1] = false,
+            7 => self.castling[0] = false,
+            56 => self.castling[3] = false,
+            63 => self.castling[2] = false,
+            _ => {}
+        }
+
+        if chess_move.castle {
+            let (rook_from, rook_to) = if chess_move.to > chess_move.from {
+                (chess_move.from + 3, chess_move.from + 1)
+            } else {
+                (chess_move.from - 4, chess_move.from - 1)
+            };
+            self.squares[rook_to] = self.squares[rook_from].take();
+        }
+
+        match (piece.color, piece.kind) {
+            (Color::White, PieceKind::King) => {
+                self.castling[0] = false;
+                self.castling[1] = false;
+            }
+            (Color::Black, PieceKind::King) => {
+                self.castling[2] = false;
+                self.castling[3] = false;
+            }
+            (Color::White, PieceKind::Rook) if chess_move.from == 0 => self.castling[1] = false,
+            (Color::White, PieceKind::Rook) if chess_move.from == 7 => self.castling[0] = false,
+            (Color::Black, PieceKind::Rook) if chess_move.from == 56 => self.castling[3] = false,
+            (Color::Black, PieceKind::Rook) if chess_move.from == 63 => self.castling[2] = false,
+            _ => {}
+        }
+
+        self.en_passant = if piece.kind == PieceKind::Pawn
+            && (chess_move.to as isize - chess_move.from as isize).abs() == 16
+        {
+            Some((chess_move.to + chess_move.from) / 2)
+        } else {
+            None
+        };
         self.side_to_move = self.side_to_move.opposite();
         true
     }
@@ -249,6 +344,13 @@ impl Position {
             .into_iter()
             .filter(|chess_move| {
                 let mut next = self.clone();
+                if chess_move.en_passant {
+                    let captured_pawn =
+                        chess_move.to as isize - next.side_to_move.pawn_direction() * 8;
+                    if let Ok(captured_pawn) = usize::try_from(captured_pawn) {
+                        next.squares[captured_pawn] = None;
+                    }
+                }
                 next.squares[chess_move.to] = Some(Piece {
                     kind: chess_move.promotion.unwrap_or(
                         next.squares[chess_move.from]
@@ -293,10 +395,27 @@ impl Position {
                     for to_file in [file as isize - 1, file as isize + 1] {
                         if let Ok(to_file) = usize::try_from(to_file)
                             && to_file < 8
-                            && let Some(target) = self.squares[to_rank * 8 + to_file]
-                            && target.color != piece.color
                         {
-                            self.add_pawn_move(from, to_rank * 8 + to_file, moves);
+                            let to = to_rank * 8 + to_file;
+                            if let Some(target) = self.squares[to] {
+                                if target.color != piece.color {
+                                    self.add_pawn_move(from, to, moves);
+                                }
+                            } else if self.en_passant == Some(to) {
+                                let captured =
+                                    (to as isize - piece.color.pawn_direction() * 8) as usize;
+                                if matches!(
+                                    self.squares[captured],
+                                    Some(Piece {
+                                        color: captured_color,
+                                        kind: PieceKind::Pawn,
+                                    }) if captured_color != piece.color
+                                ) {
+                                    let mut capture = Move::new(from, to);
+                                    capture.en_passant = true;
+                                    moves.push(capture);
+                                }
+                            }
                         }
                     }
                 }
@@ -365,6 +484,7 @@ impl Position {
                         }
                     }
                 }
+                self.add_castling_moves(from, piece.color, moves);
             }
         }
     }
@@ -391,6 +511,150 @@ impl Position {
             Some(target) if target.color != color => moves.push(Move::new(from, to)),
             _ => {}
         }
+    }
+
+    fn add_castling_moves(&self, king: usize, color: Color, moves: &mut Vec<Move>) {
+        if self.in_check(color) {
+            return;
+        }
+
+        let (home, kingside_right, queenside_right, kingside_rook, queenside_rook) =
+            if color == Color::White {
+                (4, 0, 1, 7, 0)
+            } else {
+                (60, 2, 3, 63, 56)
+            };
+        if king != home {
+            return;
+        }
+
+        if self.castling[kingside_right]
+            && matches!(
+                self.squares[kingside_rook],
+                Some(Piece {
+                    color: rook_color,
+                    kind: PieceKind::Rook,
+                }) if rook_color == color
+            )
+            && self.squares[home + 1].is_none()
+            && self.squares[home + 2].is_none()
+            && !self.square_attacked(home + 1, color)
+            && !self.square_attacked(home + 2, color)
+        {
+            let mut castle = Move::new(home, home + 2);
+            castle.castle = true;
+            moves.push(castle);
+        }
+
+        if self.castling[queenside_right]
+            && matches!(
+                self.squares[queenside_rook],
+                Some(Piece {
+                    color: rook_color,
+                    kind: PieceKind::Rook,
+                }) if rook_color == color
+            )
+            && self.squares[home - 1].is_none()
+            && self.squares[home - 2].is_none()
+            && self.squares[home - 3].is_none()
+            && !self.square_attacked(home - 1, color)
+            && !self.square_attacked(home - 2, color)
+        {
+            let mut castle = Move::new(home, home - 2);
+            castle.castle = true;
+            moves.push(castle);
+        }
+    }
+
+    fn square_attacked(&self, square: usize, defender: Color) -> bool {
+        let enemy = defender.opposite();
+        let rank = square / 8;
+        let file = square % 8;
+
+        for (rank_offset, file_offset) in [
+            (-2, -1),
+            (-2, 1),
+            (-1, -2),
+            (-1, 2),
+            (1, -2),
+            (1, 2),
+            (2, -1),
+            (2, 1),
+        ] {
+            if let Some(source) =
+                board_square(rank as isize + rank_offset, file as isize + file_offset)
+                && matches!(
+                    self.squares[source],
+                    Some(Piece {
+                        color,
+                        kind: PieceKind::Knight,
+                    }) if color == enemy
+                )
+            {
+                return true;
+            }
+        }
+
+        let pawn_rank = rank as isize - enemy.pawn_direction();
+        for pawn_file in [file as isize - 1, file as isize + 1] {
+            if let Some(source) = board_square(pawn_rank, pawn_file)
+                && matches!(
+                    self.squares[source],
+                    Some(Piece {
+                        color,
+                        kind: PieceKind::Pawn,
+                    }) if color == enemy
+                )
+            {
+                return true;
+            }
+        }
+
+        for rank_offset in -1..=1 {
+            for file_offset in -1..=1 {
+                if rank_offset == 0 && file_offset == 0 {
+                    continue;
+                }
+                if let Some(source) =
+                    board_square(rank as isize + rank_offset, file as isize + file_offset)
+                    && matches!(
+                        self.squares[source],
+                        Some(Piece {
+                            color,
+                            kind: PieceKind::King,
+                        }) if color == enemy
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+
+        for &(rank_offset, file_offset) in &[(-1, -1), (-1, 1), (1, -1), (1, 1)] {
+            if ray_attacks(
+                self,
+                square,
+                enemy,
+                rank_offset,
+                file_offset,
+                &[PieceKind::Bishop, PieceKind::Queen],
+            ) {
+                return true;
+            }
+        }
+        for &(rank_offset, file_offset) in &[(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            if ray_attacks(
+                self,
+                square,
+                enemy,
+                rank_offset,
+                file_offset,
+                &[PieceKind::Rook, PieceKind::Queen],
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     fn add_sliding_moves(
@@ -636,6 +900,28 @@ impl Position {
             Color::White => 'w',
             Color::Black => 'b',
         });
+        result.push(' ');
+        let mut rights = String::new();
+        if self.castling[0] {
+            rights.push('K');
+        }
+        if self.castling[1] {
+            rights.push('Q');
+        }
+        if self.castling[2] {
+            rights.push('k');
+        }
+        if self.castling[3] {
+            rights.push('q');
+        }
+        result.push_str(if rights.is_empty() { "-" } else { &rights });
+        result.push(' ');
+        result.push_str(
+            &self
+                .en_passant
+                .map(square_name)
+                .unwrap_or_else(|| "-".to_string()),
+        );
         result
     }
 }
@@ -690,29 +976,54 @@ pub fn square_name(square: usize) -> String {
     format!("{file}{rank}")
 }
 
+fn square_name_to_index(name: &str) -> Option<usize> {
+    if name.len() != 2 {
+        return None;
+    }
+    let mut chars = name.chars();
+    let file = chars.next()?;
+    let rank = chars.next()?.to_digit(10)? as usize;
+    let file = match file {
+        'a' => 0,
+        'b' => 1,
+        'c' => 2,
+        'd' => 3,
+        'e' => 4,
+        'f' => 5,
+        'g' => 6,
+        'h' => 7,
+        _ => return None,
+    };
+    if !(1..=8).contains(&rank) {
+        return None;
+    }
+    Some((rank - 1) * 8 + file)
+}
+
 /// Parses UCI-style square notation and selects a matching legal move.
 ///
 /// Accepts `e2e4` and promotion forms such as `e7e8q`.
 pub fn parse_move(position: &Position, notation: &str) -> Option<Move> {
     let notation = notation.trim().to_ascii_lowercase();
-    if !(4..=5).contains(&notation.len()) {
+    if !notation.is_ascii() || !(4..=5).contains(&notation.len()) {
         return None;
     }
 
     let from = square_from_name(&notation[0..2])?;
     let to = square_from_name(&notation[2..4])?;
-    let requested_promotion = notation.chars().nth(4).and_then(|symbol| match symbol {
-        'q' => Some(PieceKind::Queen),
-        'r' => Some(PieceKind::Rook),
-        'b' => Some(PieceKind::Bishop),
-        'n' => Some(PieceKind::Knight),
-        _ => None,
-    });
+    let requested_promotion = match notation.as_bytes().get(4) {
+        None => None,
+        Some(b'q') => Some(PieceKind::Queen),
+        Some(b'r') => Some(PieceKind::Rook),
+        Some(b'b') => Some(PieceKind::Bishop),
+        Some(b'n') => Some(PieceKind::Knight),
+        Some(_) => return None,
+    };
 
     position.legal_moves().into_iter().find(|chess_move| {
         chess_move.from == from
             && chess_move.to == to
-            && (notation.len() == 4 || chess_move.promotion == requested_promotion)
+            && chess_move.promotion == requested_promotion
     })
 }
 
@@ -752,8 +1063,13 @@ mod tests {
     }
 
     #[test]
-    fn starting_position_perft_three_is_four_hundred_eighty_two() {
+    fn starting_position_perft_two_is_four_hundred() {
         assert_eq!(Position::starting().perft(2), 400);
+    }
+
+    #[test]
+    fn starting_position_perft_three_is_8902() {
+        assert_eq!(Position::starting().perft(3), 8902);
     }
 
     #[test]
@@ -786,6 +1102,100 @@ mod tests {
         let position = Position::starting();
         let chess_move = parse_move(&position, "e2e4").unwrap();
         assert_eq!(chess_move.to_string(), "e2e4");
+    }
+
+    #[test]
+    fn rejects_non_ascii_move_notation_without_panicking() {
+        assert!(parse_move(&Position::starting(), "aé2").is_none());
+    }
+
+    #[test]
+    fn rejects_unknown_move_suffix() {
+        assert!(parse_move(&Position::starting(), "e2e4x").is_none());
+    }
+
+    #[test]
+    fn requires_a_promotion_suffix() {
+        let position = Position::from_fen("4k3/P7/8/8/8/8/8/4K3 w - -").unwrap();
+        assert!(parse_move(&position, "a7a8").is_none());
+        assert_eq!(
+            parse_move(&position, "a7a8q").unwrap().promotion,
+            Some(PieceKind::Queen)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_en_passant_square() {
+        assert!(
+            Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq z9").is_none()
+        );
+        assert!(
+            Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq a1").is_none()
+        );
+    }
+
+    #[test]
+    fn generates_kingside_castling() {
+        let position = Position::from_fen("r3k2r/8/8/8/8/8/8/R3K2R w KQkq -").unwrap();
+        assert!(
+            position
+                .legal_moves()
+                .iter()
+                .any(|chess_move| chess_move.from == 4 && chess_move.to == 6 && chess_move.castle)
+        );
+    }
+
+    #[test]
+    fn cannot_castle_through_an_attacked_square() {
+        let position = Position::from_fen("4kr2/8/8/8/8/8/8/4K2R w K -").unwrap();
+        assert!(
+            !position
+                .legal_moves()
+                .iter()
+                .any(|chess_move| chess_move.from == 4 && chess_move.to == 6)
+        );
+    }
+
+    #[test]
+    fn capturing_corner_rook_revokes_castling_rights() {
+        let mut position = Position::from_fen("4k2r/8/8/8/8/8/8/4K2R w Kk -").unwrap();
+        let capture = parse_move(&position, "h1h8").unwrap();
+        assert!(position.make_move(capture));
+        assert_eq!(position.to_fen(), "4k2R/8/8/8/8/8/8/4K3 b - -");
+    }
+
+    #[test]
+    fn generates_en_passant_capture() {
+        let position =
+            Position::from_fen("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6").unwrap();
+        assert!(
+            position
+                .legal_moves()
+                .iter()
+                .any(|chess_move| chess_move.from == 36
+                    && chess_move.to == 43
+                    && chess_move.en_passant)
+        );
+    }
+
+    #[test]
+    fn en_passant_cannot_expose_king_to_rook() {
+        let position = Position::from_fen("4k3/8/8/4KPpr/8/8/8/8 w - g6").unwrap();
+        assert!(parse_move(&position, "f5g6").is_none());
+    }
+
+    #[test]
+    fn rejects_en_passant_without_capturable_pawn() {
+        let position = Position::from_fen("4k3/8/8/5P2/8/8/8/4K3 w - g6").unwrap();
+        assert!(parse_move(&position, "f5g6").is_none());
+    }
+
+    #[test]
+    fn kiwipete_position_has_forty_five_legal_moves() {
+        let position =
+            Position::from_fen("r3k2r/p1ppqpb1/bn2pnp1/2pP4/1p2P3/2N2N2/PPQBBPPP/R3K2R w KQkq -")
+                .unwrap();
+        assert_eq!(position.perft(1), 45);
     }
 
     #[test]
