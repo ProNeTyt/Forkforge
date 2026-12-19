@@ -41,6 +41,18 @@ Run the test suite with:
 cargo test
 ```
 
+## Windows installer
+
+On 64-bit Windows, install the Rust stable toolchain and NSIS, then run:
+
+```powershell
+.\installer\build.ps1
+```
+
+The script builds the release executable and creates
+`dist\Forkforge-Setup-<version>.exe`. The installer adds a Start Menu shortcut
+and registers an uninstaller.
+
 ## License
 
 This project is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0). See the [LICENSE](LICENSE) file for details.
